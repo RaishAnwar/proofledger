@@ -279,4 +279,301 @@ func TestRenderUnknownPaths(t *testing.T) {
 	if !strings.Contains(Render(""), "No countersigned work yet") {
 		t.Fatalf("empty leaderboard message missing")
 	}
+	unknown := Render("bogus/[x](http://evil)")
+	if !strings.Contains(unknown, "Unknown page") || strings.Contains(unknown, "http://evil") {
+		t.Fatalf("unknown path must be friendly and not echo the raw path:\n%s", unknown)
+	}
+}
+
+func TestBadgeRender(cur realm, t *testing.T) {
+	reset()
+	// Unknown address: friendly message, no badge, raw addr not needed.
+	if !strings.Contains(Render("badge/"+stranger.String()), "No record") {
+		t.Fatalf("badge for unknown addr should say no record")
+	}
+	as(cur, worker)
+	RegisterProfile(cross(cur), "Raish", "SQL")
+	// Profile but no countersigned work yet: badge renders with a warning.
+	empty := Render("badge/" + worker.String())
+	if !strings.Contains(empty, "no countersigned work") {
+		t.Fatalf("empty badge should warn:\n%s", empty)
+	}
+	id := CreateReceipt(cross(cur), client, "Invoices", "invoice-extraction", "fp", "", 200, 9, true)
+	id2 := CreateReceipt(cross(cur), client2, "Invoices 2", "invoice-extraction", "fp", "", 300, 1, true)
+	as(cur, client)
+	ApproveReceipt(cross(cur), id, 5)
+	as(cur, client2)
+	ApproveReceipt(cross(cur), id2, 4)
+
+	badge := Render("badge/" + worker.String())
+	// score: 200 approved + 30 unique + 90 rating(4.5x20) + 0 rows + 20 reconciled = 340
+	for _, want := range []string{
+		"ProofLedger verified: Raish", "score 340",
+		"2 client-approved receipt(s)", "avg rating 4.5/5",
+		"2 unique client(s)", "500 rows checked",
+		"[View the on-chain proof](PASTE_YOUR_PROOFLEDGER_WORKER_URL_HERE)",
+		"Plain text",
+	} {
+		if !strings.Contains(badge, want) {
+			t.Fatalf("badge missing %q:\n%s", want, badge)
+		}
+	}
+}
+
+func TestBadgeInjectionSafe(cur realm, t *testing.T) {
+	reset()
+	as(cur, worker)
+	RegisterProfile(cross(cur), "Evil](http://x) Name", "s")
+	id := CreateReceipt(cross(cur), client, "Job", "other", "fp", "", 0, 0, false)
+	as(cur, client)
+	ApproveReceipt(cross(cur), id, 5)
+	badge := Render("badge/" + worker.String())
+	if strings.Contains(badge, "http://x") || strings.Contains(badge, "](http") {
+		t.Fatalf("injection survived into badge:\n%s", badge)
+	}
+}
+
+func TestStatsRender(cur realm, t *testing.T) {
+	reset()
+	empty := Render("stats")
+	if !strings.Contains(empty, "No receipts yet") || !strings.Contains(empty, "n/a") {
+		t.Fatalf("empty stats should be friendly with n/a rates:\n%s", empty)
+	}
+	as(cur, worker)
+	a := CreateReceipt(cross(cur), client, "A", "sql-report", "fp", "", 1000, 10, true)
+	CreateReceipt(cross(cur), client, "B", "sql-report", "fp", "", 2000, 20, false)
+	c := CreateReceipt(cross(cur), client2, "C", "chatbot", "fp", "", 0, 0, false)
+	as(cur, client)
+	ApproveReceipt(cross(cur), a, 5)
+	as(cur, client2)
+	DisputeReceipt(cross(cur), c, "not what was asked")
+
+	stats := Render("stats")
+	for _, want := range []string{
+		"| Total receipts | 3 |",
+		"| Unique workers | 1 |",
+		"| Unique clients | 2 |",
+		"| Rows checked (all receipts) | 3000 |",
+		"| Faults found (all receipts) | 30 |",
+		"| Rows checked (approved + finalized) | 1000 |",
+		"100.0%", // countersignature rate 1/(1+0)
+		"33.3%",  // dispute rate 1/3
+		"| pending | 1 |", "| approved | 1 |", "| disputed | 1 |", "| finalized | 0 |",
+		"| sql-report | 2 | 1 | 3000 |",
+		"| chatbot | 1 | 0 | 0 |",
+		"| dashboard | 0 | 0 | 0 |",
+	} {
+		if !strings.Contains(stats, want) {
+			t.Fatalf("stats missing %q:\n%s", want, stats)
+		}
+	}
+	// Deterministic: same state renders byte-identical stats twice.
+	if Render("stats") != stats {
+		t.Fatalf("stats render is not deterministic")
+	}
+}
+
+func TestKindLeaderboard(cur realm, t *testing.T) {
+	reset()
+	unknown := Render("kind/nft-flipping")
+	if !strings.Contains(unknown, "Unknown kind") || !strings.Contains(unknown, "kind/sql-report") {
+		t.Fatalf("unknown kind should list valid kinds:\n%s", unknown)
+	}
+	if !strings.Contains(Render("kind/dashboard"), "No countersigned dashboard work yet") {
+		t.Fatalf("empty kind should be friendly")
+	}
+	worker2 := testAddr("worker-two")
+	as(cur, worker)
+	RegisterProfile(cross(cur), "Raish", "SQL")
+	for i := 0; i < 2; i++ {
+		id := CreateReceipt(cross(cur), client, "Report", "sql-report", "fp", "", 5000, 5, true)
+		as(cur, client)
+		ApproveReceipt(cross(cur), id, 5)
+		as(cur, worker)
+	}
+	// A pending sql receipt and an approved chatbot receipt must not
+	// inflate the sql leaderboard.
+	CreateReceipt(cross(cur), client, "Pending report", "sql-report", "fp", "", 99999, 0, false)
+	chat := CreateReceipt(cross(cur), client, "Bot", "chatbot", "fp", "", 0, 0, false)
+	as(cur, client)
+	ApproveReceipt(cross(cur), chat, 5)
+
+	as(cur, worker2)
+	RegisterProfile(cross(cur), "Second", "SQL")
+	id := CreateReceipt(cross(cur), client2, "Report", "sql-report", "fp", "", 9000, 1, false)
+	as(cur, client2)
+	ApproveReceipt(cross(cur), id, 3)
+
+	page := Render("kind/sql-report")
+	if !strings.Contains(page, "4 receipt(s) in this kind (1 pending, 0 disputed)") {
+		t.Fatalf("kind header counts wrong:\n%s", page)
+	}
+	// Raish (2 approved) ranks above Second (1 approved) despite fewer rows.
+	if strings.Index(page, "Raish") > strings.Index(page, "Second") {
+		t.Fatalf("kind ranking wrong:\n%s", page)
+	}
+	if !strings.Contains(page, "| 1 | Raish | 2 | 0 | 5.0/5 | 1 | 10000 | 10 |") {
+		t.Fatalf("kind row for leader wrong:\n%s", page)
+	}
+	if Render("kind/sql-report") != page {
+		t.Fatalf("kind render is not deterministic")
+	}
+}
+
+func TestClientPage(cur realm, t *testing.T) {
+	reset()
+	if !strings.Contains(Render("client/"+stranger.String()), "No record") {
+		t.Fatalf("unknown client should say no record")
+	}
+	as(cur, worker)
+	a := CreateReceipt(cross(cur), client, "A", "sql-report", "fp", "", 100, 1, true)
+	b := CreateReceipt(cross(cur), client, "B", "dashboard", "fp", "", 0, 0, false)
+	CreateReceipt(cross(cur), client, "C", "chatbot", "fp", "", 0, 0, false)
+	// Another client's receipt must not leak into this page.
+	CreateReceipt(cross(cur), client2, "Other", "other", "fp", "", 0, 0, false)
+	as(cur, client)
+	ApproveReceipt(cross(cur), a, 5)
+	DisputeReceipt(cross(cur), b, "chart is wrong")
+
+	page := Render("client/" + client.String())
+	for _, want := range []string{
+		"| Receipts naming this client | 3 |",
+		"| Unique workers | 1 |",
+		"| Counter-signatures given (approved) | 1 |",
+		"| Disputes raised | 1 (0 resolved, 1 open) |",
+		"| Finalized in silence (never decided) | 0 |",
+		"| Awaiting this client's decision | 1 |",
+		"100.0%",
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("client page missing %q:\n%s", want, page)
+		}
+	}
+	if strings.Contains(page, "Other") {
+		t.Fatalf("another client's receipt leaked:\n%s", page)
+	}
+	// The worker is not a client on any receipt here.
+	if !strings.Contains(Render("client/"+worker.String()), "No record") {
+		t.Fatalf("worker-only address should have no client record")
+	}
+}
+
+func TestReceiptDetailTimestamps(cur realm, t *testing.T) {
+	reset()
+	as(cur, worker)
+	id := CreateReceipt(cross(cur), client, "Timed job", "automation", "fp", "", 10, 0, false)
+	pending := Render("receipt/" + "0")
+	for _, want := range []string{
+		"created: ", " UTC", "dispute deadline: ",
+		"14 day(s) remaining", "waiting on the named client",
+	} {
+		if !strings.Contains(pending, want) {
+			t.Fatalf("pending receipt missing %q:\n%s", want, pending)
+		}
+	}
+	as(cur, client)
+	ApproveReceipt(cross(cur), id, 4)
+	approved := GetReceipt(id)
+	if !strings.Contains(approved, "decided: ") ||
+		!strings.Contains(approved, "counter-signed") ||
+		strings.Contains(approved, "dispute deadline") {
+		t.Fatalf("approved receipt detail wrong:\n%s", approved)
+	}
+}
+
+func TestSearchRender(cur realm, t *testing.T) {
+	reset()
+	if !strings.Contains(Render("search/"), "Give a term") {
+		t.Fatalf("empty search should prompt for a term")
+	}
+	if !strings.Contains(Render("search"), "Give a term") {
+		t.Fatalf("bare search path should prompt for a term")
+	}
+	as(cur, worker)
+	RegisterProfile(cross(cur), "Raish", "SQL")
+	a := CreateReceipt(cross(cur), client, "Invoice extraction March", "invoice-extraction", "fp", "PDFs to CSV", 200, 9, true)
+	CreateReceipt(cross(cur), client, "Sales dashboard", "dashboard", "fp", "", 0, 0, false)
+	as(cur, client)
+	ApproveReceipt(cross(cur), a, 5)
+
+	// Case-insensitive title match.
+	if page := Render("search/INVOICE"); !strings.Contains(page, "1 receipt(s) match") ||
+		!strings.Contains(page, "Invoice extraction March") {
+		t.Fatalf("title search wrong:\n%s", page)
+	}
+	// Kind, status, worker-name, and summary matches.
+	if !strings.Contains(Render("search/dashboard"), "Sales dashboard") {
+		t.Fatalf("kind search failed")
+	}
+	if !strings.Contains(Render("search/approved"), "Invoice extraction March") {
+		t.Fatalf("status search failed")
+	}
+	if page := Render("search/raish"); !strings.Contains(page, "2 receipt(s) match") {
+		t.Fatalf("worker-name search wrong:\n%s", page)
+	}
+	if !strings.Contains(Render("search/csv"), "Invoice extraction March") {
+		t.Fatalf("summary search failed")
+	}
+	// No match is friendly; a hostile term is sanitized, never echoed raw.
+	if !strings.Contains(Render("search/zzzznope"), "No receipts match") {
+		t.Fatalf("no-match search should be friendly")
+	}
+	hostile := Render("search/[x](http://evil)")
+	if strings.Contains(hostile, "http://evil") || strings.Contains(hostile, "](") {
+		t.Fatalf("search term injection survived:\n%s", hostile)
+	}
+}
+
+func TestSearchCap(cur realm, t *testing.T) {
+	reset()
+	as(cur, worker)
+	for i := 0; i < 25; i++ {
+		CreateReceipt(cross(cur), client, "Bulk job", "other", "fp", "", 0, 0, false)
+	}
+	page := Render("search/bulk")
+	if !strings.Contains(page, "25 receipt(s) match") ||
+		!strings.Contains(page, "Showing the latest 20 of 25") {
+		t.Fatalf("search cap wrong:\n%s", page)
+	}
+}
+
+func TestDisputeEvidence(cur realm, t *testing.T) {
+	reset()
+	as(cur, worker)
+	id := CreateReceipt(cross(cur), client, "Cleaning", "data-cleaning", "fp", "", 100, 2, false)
+	mustPanic(t, "evidence while pending", func() {
+		AttachDisputeEvidence(cross(cur), id, "sha256:early")
+	})
+	as(cur, client)
+	DisputeReceipt(cross(cur), id, "duplicates remain")
+	as(cur, stranger)
+	mustPanic(t, "stranger evidence", func() {
+		AttachDisputeEvidence(cross(cur), id, "sha256:stranger")
+	})
+	as(cur, worker)
+	AttachDisputeEvidence(cross(cur), id, "sha256:worker-evidence")
+	mustPanic(t, "worker evidence twice", func() {
+		AttachDisputeEvidence(cross(cur), id, "sha256:swapped")
+	})
+	as(cur, client)
+	AttachDisputeEvidence(cross(cur), id, "sha256:client-evidence")
+	mustPanic(t, "client evidence twice", func() {
+		AttachDisputeEvidence(cross(cur), id, "sha256:swapped")
+	})
+	text := GetReceipt(id)
+	if !strings.Contains(text, "worker evidence fingerprint: sha256:worker-evidence") ||
+		!strings.Contains(text, "client evidence fingerprint: sha256:client-evidence") {
+		t.Fatalf("evidence missing from receipt:\n%s", text)
+	}
+	// Evidence carries no score weight, and resolution still works.
+	if ScoreOf(worker) != 0 {
+		t.Fatalf("evidence must not move score, got %d", ScoreOf(worker))
+	}
+	ResolveDispute(cross(cur), id, 4)
+	if !strings.Contains(GetReceipt(id), "accepted the work after resolution") {
+		t.Fatalf("resolved receipt explanation wrong:\n%s", GetReceipt(id))
+	}
+	mustPanic(t, "evidence after resolution", func() {
+		AttachDisputeEvidence(cross(cur), id, "sha256:late")
+	})
 }

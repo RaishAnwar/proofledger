@@ -30,13 +30,21 @@ or whether the totals actually reconciled.
    signature: *this deliverable, with this fingerprint, was received and
    accepted.*
 3. **Dispute fairly** — A disputed receipt earns no score. The worker can
-   `RespondToDispute` on the same permanent record; the client can then
-   `ResolveDispute(id, rating)` after a fix. The dispute history is never
-   erased.
+   `RespondToDispute` on the same permanent record; either party can bind
+   an evidence fingerprint with `AttachDisputeEvidence(id, hash)` (once
+   each, immutable — evidence cannot be swapped after the fact); the
+   client can then `ResolveDispute(id, rating)` after a fix. The dispute
+   history is never erased.
 4. **Silence can't erase work** — If the client does nothing for 14 days,
    the worker can `FinalizeReceipt`. It records delivered work but scores
    less than an approval and carries no rating: silence is weaker evidence
    than a signature.
+5. **Take the proof with you** — `Render("badge/{addr}")` emits a
+   copy-paste markdown and plain-text badge (score, client-approved
+   count, average rating, unique clients, rows checked) for a GitHub,
+   Contra, or Fiverr profile, linking back to the on-chain record. The
+   badge is the retention hook: reputation you can show where clients
+   actually look, verified by a link instead of a screenshot.
 
 ## The score
 
@@ -72,7 +80,25 @@ friendly address cannot manufacture a reputation.
   of markdown/control characters, and bare-URL/@mention autolinking is
   defused before storage, so `Render()` output cannot be injected.
 - **Deterministic leaderboard.** Total-order comparator (score → approved →
-  address); no map-iteration order leaks into output.
+  address); no map-iteration order leaks into output. The same rule covers
+  every grouped view: stats walk a fixed status/kind order, per-kind
+  leaderboards rank by approved → finalized → rows → address.
+- **Views are computed, not cached.** Stats, per-kind leaderboards, the
+  client page, search, and the badge are read-only `Render` paths computed
+  from the receipts at render time. They add no stored state, so they can
+  never drift from the record — and they cannot move the score.
+- **Two-sided trust.** `client/{addr}` shows counter-signatures given,
+  disputes raised/resolved, receipts finalized in silence, and decisions
+  still owed. A worker can vet a prospective client the same way a client
+  vets a worker.
+- **No endorsement/vouching (deliberate).** A generic vouch is the most
+  farmable signal in any reputation system — sybil addresses vouching for
+  each other — and would dilute the one signal that is hard to fake here:
+  a named client counter-signing a specific fingerprinted deliverable.
+  Ratings already capture client sentiment, bound to real receipts. If
+  endorsements ever ship, they must be restricted to clients with
+  approved receipts, unique-endorser weighted, and capped like every
+  other score component.
 
 Honest limitation: two colluding addresses can countersign fake work — true
 of every reputation system. ProofLedger raises the cost (unique-client
@@ -88,10 +114,24 @@ eliminate it.
 | `ApproveReceipt(id, rating)` | named client | counter-sign, rating 1–5 |
 | `DisputeReceipt(id, reason)` | named client | contest within 14 days |
 | `RespondToDispute(id, response)` | worker | reply on the permanent record |
+| `AttachDisputeEvidence(id, evidenceHash)` | worker or named client | bind an evidence fingerprint to an open dispute, once per party, immutable |
 | `ResolveDispute(id, rating)` | named client | accept after a fix |
 | `FinalizeReceipt(id)` | worker | close after 14 days of client silence |
 | `ScoreOf(addr)` / `ProfileOf(addr)` / `GetReceipt(id)` | anyone | read-only views |
-| `Render(path)` | anyone | `""` leaderboard, `receipt/{id}`, `worker/{addr}` |
+| `Render(path)` | anyone | see Render paths below |
+
+### Render paths
+
+| Path | What |
+|---|---|
+| `""` | leaderboard, latest receipts, score formula, how to use it |
+| `receipt/{id}` | one receipt in full: status explanation, created/decided timestamps (UTC), dispute deadline + days remaining while pending, dispute/evidence record |
+| `worker/{addr}` | one worker's aggregate record and receipts |
+| `badge/{addr}` | exportable copy-paste proof badge (markdown + plain text) for GitHub/Contra/Fiverr |
+| `client/{addr}` | one client's counter-signatures, disputes raised/resolved, silence-finalized, decisions owed |
+| `kind/{kind}` | per-kind leaderboard (e.g. `kind/invoice-extraction`) |
+| `stats` | realm totals: receipts by status/kind, rows/faults, unique workers/clients, countersignature and dispute rates |
+| `search/{term}` | case-insensitive substring search over title, summary, kind, status, worker name (latest 20) |
 
 Kinds: `data-cleaning`, `invoice-extraction`, `sql-report`, `dashboard`,
 `chatbot`, `automation`, `other`.
@@ -106,7 +146,7 @@ library (`GNOROOT`).
 export GNOROOT=/path/to/gno-source
 gno fmt -w .
 gno lint .
-gno test -v .     # 11 tests: happy paths + every failure path
+gno test -v .     # 20 tests: happy paths + every failure path
 ```
 
 ## Deploy to Onyx testnet
@@ -114,6 +154,13 @@ gno test -v .     # 11 tests: happy paths + every failure path
 Realm path: `gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger`
 Live on Onyx testnet: https://onyx.testnets.gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger
 (deployed at height 1873407, seeded with labelled demo receipts — one client-approved 5/5, one pending)
+
+Note: Gno package paths are immutable — `addpkg` to an existing public
+realm path is rejected (`package already exists`), so the Onyx deployment
+runs the version deployed at that height. The badge/stats/kind/client/
+search views and dispute evidence in this repo are the current code,
+tested locally (20 tests) and ready for the mainnet deployment, which is
+the judged version.
 
 1. Fund the deployer address from https://faucet.gno.land (Onyx, 100 GNOT
    per claim; hCaptcha — a human step). Deploy + storage deposit needs
@@ -137,9 +184,17 @@ gnokey maketx addpkg \
 
 ## Roadmap (retention phase)
 
-- Per-kind leaderboards (best invoice-extraction record, best SQL record…)
-- Client-side "verified hirer" badges from countersignature history
+Shipped in the current code: exportable proof badge (`badge/{addr}`),
+per-kind leaderboards (`kind/{kind}`), client record page (`client/{addr}`),
+realm stats (`stats`), search (`search/{term}`), receipt timestamps +
+dispute-deadline countdown, and dispute evidence fingerprints.
+
+Next:
+
 - Optional escrow companion realm that releases payment on `ApproveReceipt`
+- Endorsements only if they can be made farm-proof (approved-receipt
+  clients only, unique-endorser weighted, capped) — see Design decisions
+- A hosted badge image (SVG) generated from the same on-chain numbers
 - Mainnet deployment once Onyx usage proves the score formula
 
 ## License

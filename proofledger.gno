@@ -16,6 +16,13 @@
 //   - A public, deterministic reputation score is computed from approved
 //     receipts only. The formula is published in Render() and in the README;
 //     anyone can recompute it from the receipts on this realm.
+//   - The proof is portable: Render("badge/{addr}") emits a copy-paste
+//     markdown/plain-text badge (score, approved count, average rating)
+//     for a GitHub/Contra/Fiverr profile, linking back to the on-chain
+//     record. Per-kind leaderboards, a client page (two-sided trust: who
+//     counter-signs, who disputes), realm stats, and search are all
+//     read-only Render paths computed deterministically from receipts —
+//     they add no state and cannot move the score.
 //
 // Design decisions (deliberate, and documented for judges):
 //
@@ -86,6 +93,19 @@ var validKinds = map[string]bool{
 	"other":              true,
 }
 
+// kindOrder is the fixed display order for kinds in Render() tables.
+// Iterating validKinds (a map) would leak nondeterministic order into
+// output; every grouped view walks this slice instead.
+var kindOrder = []string{
+	"data-cleaning",
+	"invoice-extraction",
+	"sql-report",
+	"dashboard",
+	"chatbot",
+	"automation",
+	"other",
+}
+
 // Receipt is one registered deliverable and its countersignature state.
 type Receipt struct {
 	ID               int
@@ -102,8 +122,14 @@ type Receipt struct {
 	Rating           int // 1-5, set on approval; 0 otherwise
 	DisputeReason    string
 	WorkerResponse   string
-	CreatedAt        int64 // unix seconds
-	DecidedAt        int64 // unix seconds, 0 while pending/disputed
+	// Evidence fingerprints (hashes of off-chain evidence: screenshots,
+	// logs, the disputed file), attachable once per party while disputed.
+	// Separate fields so neither side can overwrite the other's evidence,
+	// and write-once so evidence cannot be swapped after the fact.
+	WorkerEvidence string
+	ClientEvidence string
+	CreatedAt      int64 // unix seconds
+	DecidedAt      int64 // unix seconds, 0 while pending/disputed
 }
 
 // Profile aggregates one worker's countersigned history. Counters are
@@ -332,6 +358,37 @@ func RespondToDispute(cur realm, id int, response string) string {
 	return "response recorded on receipt " + strconv.Itoa(id)
 }
 
+// AttachDisputeEvidence binds an evidence fingerprint (hash of the
+// disputed file, screenshots, logs — computed off-chain) to a disputed
+// receipt. Either party may attach exactly once, only while the dispute
+// is open; the hash is immutable afterwards, so neither side can swap
+// evidence once the other has seen it. It carries no score weight: it
+// makes the dispute record checkable, it does not adjudicate it.
+func AttachDisputeEvidence(cur realm, id int, evidenceHash string) string {
+	caller := cur.Previous().Address()
+	r := getReceipt(id)
+	if caller != r.Worker && caller != r.Client {
+		panic("only the worker or the named client can attach evidence on receipt " + strconv.Itoa(id))
+	}
+	if r.Status != StatusDisputed {
+		panic("receipt " + strconv.Itoa(id) + " is " + r.Status + ", not disputed: evidence attaches to an open dispute")
+	}
+	hash := clean(evidenceHash, maxFingerprintLen, "evidenceHash", true)
+	if caller == r.Worker {
+		if r.WorkerEvidence != "" {
+			panic("worker evidence already attached to receipt " + strconv.Itoa(id) + " and cannot be replaced")
+		}
+		r.WorkerEvidence = hash
+	} else {
+		if r.ClientEvidence != "" {
+			panic("client evidence already attached to receipt " + strconv.Itoa(id) + " and cannot be replaced")
+		}
+		r.ClientEvidence = hash
+	}
+	chain.Emit("DisputeEvidence", "id", strconv.Itoa(id), "by", caller.String())
+	return "evidence fingerprint recorded on receipt " + strconv.Itoa(id)
+}
+
 // ResolveDispute is the client accepting the work after a dispute
 // (e.g. after a fix). Counts as an approval with the given rating.
 func ResolveDispute(cur realm, id, rating int) string {
@@ -466,13 +523,38 @@ func ProfileOf(addr address) string {
 	return profileText(p)
 }
 
+// formatTime renders unix seconds as a human-readable UTC timestamp.
+func formatTime(unix int64) string {
+	return time.Unix(unix, 0).UTC().Format("2006-01-02 15:04 UTC")
+}
+
+// statusExplanation is the one-line plain-language meaning of a status,
+// shown on every receipt so a non-crypto reader (a hiring client) does
+// not need the README to interpret the record.
+func statusExplanation(r *Receipt) string {
+	switch r.Status {
+	case StatusApproved:
+		if r.DisputeReason != "" {
+			return "the client disputed this receipt, then accepted the work after resolution; the dispute stays on the record."
+		}
+		return "the named client counter-signed: this deliverable was received and accepted."
+	case StatusDisputed:
+		return "the client contested this receipt; it earns no score until the client resolves it."
+	case StatusFinalized:
+		return "the client stayed silent for the full 14-day window and the worker finalized; delivered work is recorded, but silence is weaker evidence than a counter-signature."
+	default: // pending
+		return "waiting on the named client to approve or dispute within the 14-day window."
+	}
+}
+
 func receiptText(r *Receipt) string {
 	s := "Receipt #" + strconv.Itoa(r.ID) + ": " + r.Title + "\n"
 	s += "status: " + r.Status
 	if r.Rating > 0 {
 		s += " (rating " + strconv.Itoa(r.Rating) + "/5)"
 	}
-	s += "\nkind: " + r.Kind + "\n"
+	s += " — " + statusExplanation(r) + "\n"
+	s += "kind: " + r.Kind + "\n"
 	s += "worker: " + r.Worker.String() + "\n"
 	s += "client: " + r.Client.String() + "\n"
 	s += "fingerprint: " + r.Fingerprint + "\n"
@@ -482,13 +564,73 @@ func receiptText(r *Receipt) string {
 	s += "quality checks: " + strconv.Itoa(r.RowsChecked) + " rows checked, " +
 		strconv.Itoa(r.FaultsFound) + " faults found, totals reconciled: " +
 		strconv.FormatBool(r.TotalsReconciled) + "\n"
+	s += "created: " + formatTime(r.CreatedAt) + "\n"
+	if r.Status == StatusPending {
+		deadline := r.CreatedAt + DisputeWindowSeconds
+		s += "dispute deadline: " + formatTime(deadline)
+		if remaining := deadline - now(); remaining > 0 {
+			days := (remaining + 86399) / 86400 // ceil: any part-day counts
+			s += " (" + strconv.FormatInt(days, 10) + " day(s) remaining for the client to approve or dispute)"
+		} else {
+			s += " (window closed: the worker may now finalize)"
+		}
+		s += "\n"
+	}
+	if r.DecidedAt > 0 {
+		s += "decided: " + formatTime(r.DecidedAt) + "\n"
+	}
 	if r.DisputeReason != "" {
 		s += "dispute: " + r.DisputeReason + "\n"
 	}
 	if r.WorkerResponse != "" {
 		s += "worker response: " + r.WorkerResponse + "\n"
 	}
+	if r.WorkerEvidence != "" {
+		s += "worker evidence fingerprint: " + r.WorkerEvidence + "\n"
+	}
+	if r.ClientEvidence != "" {
+		s += "client evidence fingerprint: " + r.ClientEvidence + "\n"
+	}
 	return s
+}
+
+// avgRatingText renders a profile's average rating with one decimal
+// place, computed in integers (no floats anywhere in the realm).
+func avgRatingText(p *Profile) string {
+	if p.RatingCount == 0 {
+		return "no ratings yet"
+	}
+	avg10 := p.RatingSum * 10 / p.RatingCount
+	return strconv.Itoa(avg10/10) + "." + strconv.Itoa(avg10%10) + "/5"
+}
+
+// percentText renders num/den as a one-decimal percentage, integer-only,
+// and is safe on an empty realm (den == 0 renders "n/a", never divides).
+func percentText(num, den int) string {
+	if den == 0 {
+		return "n/a"
+	}
+	p10 := num * 1000 / den
+	return strconv.Itoa(p10/10) + "." + strconv.Itoa(p10%10) + "%"
+}
+
+// displayName is a worker's cleaned public name, or a short address.
+// The name was cleaned before storage; clean() is re-applied here as
+// defence in depth for the exportable badge, where the text leaves
+// this realm and lands in third-party markdown.
+func displayName(addr address) string {
+	if p, ok := profiles[addr.String()]; ok && p.Name != "" {
+		return clean(p.Name, maxNameLen, "name", true)
+	}
+	return shortAddr(addr)
+}
+
+// receiptLine is the one-line receipt summary shared by the worker,
+// client, kind, search, and home views.
+func receiptLine(r *Receipt) string {
+	return "- #" + strconv.Itoa(r.ID) + " [" + r.Status + "] " + r.Title +
+		" (" + r.Kind + ", " + strconv.Itoa(r.RowsChecked) + " rows, " +
+		strconv.Itoa(r.FaultsFound) + " faults)\n"
 }
 
 func profileText(p *Profile) string {
@@ -507,10 +649,8 @@ func profileText(p *Profile) string {
 		", open disputes: " + strconv.Itoa(p.OpenDispute) + "\n"
 	s += "unique clients: " + strconv.Itoa(len(p.Clients)) + "\n"
 	if p.RatingCount > 0 {
-		// one decimal place without floats: sum*10/count
-		avg10 := p.RatingSum * 10 / p.RatingCount
-		s += "average rating: " + strconv.Itoa(avg10/10) + "." + strconv.Itoa(avg10%10) +
-			"/5 from " + strconv.Itoa(p.RatingCount) + " approvals\n"
+		s += "average rating: " + avgRatingText(p) +
+			" from " + strconv.Itoa(p.RatingCount) + " approvals\n"
 	}
 	s += "rows checked (approved+finalized): " + strconv.Itoa(p.RowsChecked) +
 		", faults found: " + strconv.Itoa(p.FaultsFound) +
@@ -549,12 +689,365 @@ func leaderboard() []*Profile {
 	return list
 }
 
+// badgePage renders the exportable proof badge: copy-paste markdown and
+// plain-text snippets a freelancer can put on a GitHub, Contra, or
+// Fiverr profile. This is the retention hook — the on-chain record only
+// earns its keep if it can be shown where clients actually look. The
+// snippet carries a link placeholder (the realm cannot know its own
+// public URL on every network) and only cleaned, stored values, so it
+// is injection-safe in third-party markdown.
+func badgePage(addr address) string {
+	p, ok := profiles[addr.String()]
+	if !ok {
+		return "# ProofLedger\n\nNo record for this address yet, so there is no badge to export. " +
+			"Register a profile and get a receipt counter-signed first.\n"
+	}
+	name := displayName(addr)
+	score := strconv.Itoa(ScoreOf(addr))
+	approved := strconv.Itoa(p.Approved)
+	rating := avgRatingText(p)
+	clients := strconv.Itoa(len(p.Clients))
+	rows := strconv.Itoa(p.RowsChecked)
+
+	out := "# ProofLedger badge\n\n"
+	out += "Copy either snippet onto your GitHub, Contra, or Fiverr profile, " +
+		"then replace `PASTE_YOUR_PROOFLEDGER_WORKER_URL_HERE` with the public " +
+		"URL of your worker page (this realm's address + `/worker/" + addr.String() + "`).\n\n"
+	out += "## Markdown (GitHub, Contra, blogs)\n\n```\n"
+	out += "**ProofLedger verified: " + name + "** — score " + score +
+		" · " + approved + " client-approved receipt(s) · avg rating " + rating +
+		" · " + clients + " unique client(s) · " + rows + " rows checked. " +
+		"[View the on-chain proof](PASTE_YOUR_PROOFLEDGER_WORKER_URL_HERE)\n```\n\n"
+	out += "## Plain text (Fiverr, anywhere markdown is stripped)\n\n```\n"
+	out += "ProofLedger verified: " + name + " — score " + score +
+		", " + approved + " client-approved receipt(s), avg rating " + rating +
+		", " + clients + " unique client(s), " + rows +
+		" rows checked. On-chain proof: PASTE_YOUR_PROOFLEDGER_WORKER_URL_HERE\n```\n\n"
+	if p.Approved+p.Finalized == 0 {
+		out += "Note: this badge currently shows no countersigned work. It becomes " +
+			"worth pasting after your first client approval.\n"
+	} else {
+		out += "Every number in the badge is recomputable from the receipts on " +
+			"this realm; the link is the verification, not a screenshot.\n"
+	}
+	return out
+}
+
+// statsPage aggregates the whole realm from the receipts themselves
+// (not from cached counters), in fixed status/kind order, so the output
+// is deterministic and independently checkable.
+func statsPage() string {
+	byStatus := map[string]int{}
+	kindTotal := map[string]int{}
+	kindApproved := map[string]int{}
+	kindRows := map[string]int{}
+	workers := map[string]bool{}
+	clients := map[string]bool{}
+	totalRows, totalFaults := 0, 0
+	provenRows, provenFaults := 0, 0 // approved + finalized only
+	everDisputed := 0
+	for _, r := range receipts {
+		byStatus[r.Status]++
+		kindTotal[r.Kind]++
+		kindRows[r.Kind] += r.RowsChecked
+		if r.Status == StatusApproved {
+			kindApproved[r.Kind]++
+		}
+		workers[r.Worker.String()] = true
+		clients[r.Client.String()] = true
+		totalRows += r.RowsChecked
+		totalFaults += r.FaultsFound
+		if r.Status == StatusApproved || r.Status == StatusFinalized {
+			provenRows += r.RowsChecked
+			provenFaults += r.FaultsFound
+		}
+		if r.DisputeReason != "" {
+			everDisputed++
+		}
+	}
+	approved := byStatus[StatusApproved]
+	finalized := byStatus[StatusFinalized]
+
+	out := "# ProofLedger stats\n\n"
+	if len(receipts) == 0 {
+		out += "No receipts yet. Stats appear here as soon as the first " +
+			"deliverable is registered.\n\n"
+	}
+	out += "| Metric | Value |\n|---|---|\n"
+	out += "| Total receipts | " + strconv.Itoa(len(receipts)) + " |\n"
+	out += "| Unique workers | " + strconv.Itoa(len(workers)) + " |\n"
+	out += "| Unique clients | " + strconv.Itoa(len(clients)) + " |\n"
+	out += "| Rows checked (all receipts) | " + strconv.Itoa(totalRows) + " |\n"
+	out += "| Faults found (all receipts) | " + strconv.Itoa(totalFaults) + " |\n"
+	out += "| Rows checked (approved + finalized) | " + strconv.Itoa(provenRows) + " |\n"
+	out += "| Faults found (approved + finalized) | " + strconv.Itoa(provenFaults) + " |\n"
+	out += "| Countersignature rate (approved / approved + finalized) | " +
+		percentText(approved, approved+finalized) + " |\n"
+	out += "| Dispute rate (ever disputed / total) | " +
+		percentText(everDisputed, len(receipts)) + " |\n\n"
+
+	out += "## Receipts by status\n\n| Status | Count |\n|---|---|\n"
+	for _, st := range []string{StatusPending, StatusApproved, StatusDisputed, StatusFinalized} {
+		out += "| " + st + " | " + strconv.Itoa(byStatus[st]) + " |\n"
+	}
+	out += "\n## Receipts by kind\n\n| Kind | Receipts | Approved | Rows checked |\n|---|---|---|---|\n"
+	for _, kind := range kindOrder {
+		out += "| " + kind + " | " + strconv.Itoa(kindTotal[kind]) +
+			" | " + strconv.Itoa(kindApproved[kind]) +
+			" | " + strconv.Itoa(kindRows[kind]) + " |\n"
+	}
+	out += "\nAll figures are computed from the receipts on this realm at render time.\n"
+	return out
+}
+
+// kindEntry is one worker's aggregate within a single work kind,
+// computed from receipts at render time (no extra stored state, so it
+// can never drift from the receipts it summarises).
+type kindEntry struct {
+	addr      address
+	approved  int
+	finalized int
+	ratingSum int
+	ratingN   int
+	rows      int
+	faults    int
+	clients   map[string]bool
+}
+
+// kindPage is the per-kind leaderboard: who has the strongest
+// countersigned record in, say, invoice extraction specifically. Ranked
+// by approved desc, finalized desc, rows checked desc, address asc — a
+// total order, so output is deterministic.
+func kindPage(kind string) string {
+	if !validKinds[kind] {
+		out := "# ProofLedger\n\nUnknown kind. Valid kinds:\n\n"
+		for _, k := range kindOrder {
+			out += "- `kind/" + k + "`\n"
+		}
+		return out
+	}
+	byAddr := map[string]*kindEntry{}
+	total, pending, disputed := 0, 0, 0
+	for _, r := range receipts {
+		if r.Kind != kind {
+			continue
+		}
+		total++
+		switch r.Status {
+		case StatusPending:
+			pending++
+		case StatusDisputed:
+			disputed++
+		}
+		if r.Status != StatusApproved && r.Status != StatusFinalized {
+			continue
+		}
+		e, ok := byAddr[r.Worker.String()]
+		if !ok {
+			e = &kindEntry{addr: r.Worker, clients: map[string]bool{}}
+			byAddr[r.Worker.String()] = e
+		}
+		if r.Status == StatusApproved {
+			e.approved++
+			e.ratingSum += r.Rating
+			e.ratingN++
+			e.clients[r.Client.String()] = true // only countersigned work earns a client
+		} else {
+			e.finalized++
+		}
+		e.rows += r.RowsChecked
+		e.faults += r.FaultsFound
+	}
+	var list []*kindEntry
+	for _, e := range byAddr {
+		list = append(list, e)
+	}
+	less := func(a, b *kindEntry) bool {
+		if a.approved != b.approved {
+			return a.approved > b.approved
+		}
+		if a.finalized != b.finalized {
+			return a.finalized > b.finalized
+		}
+		if a.rows != b.rows {
+			return a.rows > b.rows
+		}
+		return a.addr.String() < b.addr.String()
+	}
+	for i := 1; i < len(list); i++ {
+		for j := i; j > 0 && less(list[j], list[j-1]); j-- {
+			list[j], list[j-1] = list[j-1], list[j]
+		}
+	}
+
+	out := "# ProofLedger — " + kind + " leaderboard\n\n"
+	out += strconv.Itoa(total) + " receipt(s) in this kind (" +
+		strconv.Itoa(pending) + " pending, " + strconv.Itoa(disputed) + " disputed).\n\n"
+	if len(list) == 0 {
+		out += "No countersigned " + kind + " work yet. Be the first: create a " +
+			"receipt in this kind and ask your client to approve it.\n"
+		return out
+	}
+	out += "| Rank | Worker | Approved | Finalized | Avg rating | Unique clients | Rows checked | Faults found |\n"
+	out += "|---|---|---|---|---|---|---|---|\n"
+	for i, e := range list {
+		if i >= 20 {
+			break
+		}
+		rating := "no ratings yet"
+		if e.ratingN > 0 {
+			avg10 := e.ratingSum * 10 / e.ratingN
+			rating = strconv.Itoa(avg10/10) + "." + strconv.Itoa(avg10%10) + "/5"
+		}
+		out += "| " + strconv.Itoa(i+1) + " | " + displayName(e.addr) +
+			" | " + strconv.Itoa(e.approved) +
+			" | " + strconv.Itoa(e.finalized) +
+			" | " + rating +
+			" | " + strconv.Itoa(len(e.clients)) +
+			" | " + strconv.Itoa(e.rows) +
+			" | " + strconv.Itoa(e.faults) + " |\n"
+	}
+	return out
+}
+
+// clientPage shows the other side of the trust record: receipts where
+// this address is the named client — counter-signatures given, disputes
+// raised, work left to finalize in silence, and receipts still awaiting
+// their decision. A worker can check a prospective client the same way
+// a client checks a worker.
+func clientPage(addr address) string {
+	var mine []*Receipt
+	approved, finalized, pending, openDisputed, everDisputed, resolved := 0, 0, 0, 0, 0, 0
+	workers := map[string]bool{}
+	for _, r := range receipts {
+		if r.Client != addr {
+			continue
+		}
+		mine = append(mine, r)
+		workers[r.Worker.String()] = true
+		switch r.Status {
+		case StatusApproved:
+			approved++
+			if r.DisputeReason != "" {
+				resolved++
+			}
+		case StatusFinalized:
+			finalized++
+		case StatusPending:
+			pending++
+		case StatusDisputed:
+			openDisputed++
+		}
+		if r.DisputeReason != "" {
+			everDisputed++
+		}
+	}
+	if len(mine) == 0 {
+		return "# ProofLedger\n\nNo record for this address as a client yet. " +
+			"When a worker names this address on a receipt, its " +
+			"counter-signatures and disputes will appear here.\n"
+	}
+	out := "# ProofLedger — client record\n\n"
+	out += "Client: " + addr.String() + "\n\n"
+	out += "| Metric | Value |\n|---|---|\n"
+	out += "| Receipts naming this client | " + strconv.Itoa(len(mine)) + " |\n"
+	out += "| Unique workers | " + strconv.Itoa(len(workers)) + " |\n"
+	out += "| Counter-signatures given (approved) | " + strconv.Itoa(approved) + " |\n"
+	out += "| Disputes raised | " + strconv.Itoa(everDisputed) +
+		" (" + strconv.Itoa(resolved) + " resolved, " +
+		strconv.Itoa(openDisputed) + " open) |\n"
+	out += "| Finalized in silence (never decided) | " + strconv.Itoa(finalized) + " |\n"
+	out += "| Awaiting this client's decision | " + strconv.Itoa(pending) + " |\n"
+	out += "| Countersignature rate (approved / approved + finalized) | " +
+		percentText(approved, approved+finalized) + " |\n\n"
+	out += "## Receipts\n\n"
+	shown := 0
+	for i := len(mine) - 1; i >= 0 && shown < 25; i-- {
+		out += receiptLine(mine[i])
+		shown++
+	}
+	if len(mine) > shown {
+		out += "\nShowing the latest " + strconv.Itoa(shown) + " of " +
+			strconv.Itoa(len(mine)) + " receipts.\n"
+	}
+	return out
+}
+
+// searchPage matches a sanitized term against receipt title, summary,
+// kind, status, and worker name (case-insensitive substring), newest
+// first, capped so Render output stays bounded. The raw term is never
+// echoed: only its cleaned form, so the path cannot inject markdown.
+func searchPage(rawTerm string) string {
+	term := rawTerm
+	if len(term) > 64 {
+		term = term[:64]
+	}
+	term = clean(term, 64, "search term", false)
+	if term == "" {
+		return "# ProofLedger search\n\nGive a term to search for, e.g. " +
+			"`search/invoice`, `search/approved`, or `search/sql-report`. " +
+			"Search matches title, summary, kind, status, and worker name.\n"
+	}
+	needle := strings.ToLower(term)
+	var matches []*Receipt
+	for _, r := range receipts {
+		hay := strings.ToLower(r.Title + " " + r.Summary + " " + r.Kind + " " + r.Status)
+		if p, ok := profiles[r.Worker.String()]; ok {
+			hay += " " + strings.ToLower(p.Name)
+		}
+		if strings.Contains(hay, needle) {
+			matches = append(matches, r)
+		}
+	}
+	out := "# ProofLedger search\n\n"
+	if len(matches) == 0 {
+		out += "No receipts match \"" + term + "\". Try a kind " +
+			"(`search/sql-report`), a status (`search/approved`), or a word " +
+			"from a receipt title.\n"
+		return out
+	}
+	out += strconv.Itoa(len(matches)) + " receipt(s) match \"" + term + "\".\n\n"
+	shown := 0
+	for i := len(matches) - 1; i >= 0 && shown < 20; i-- {
+		out += receiptLine(matches[i])
+		shown++
+	}
+	if len(matches) > shown {
+		out += "\nShowing the latest " + strconv.Itoa(shown) + " of " +
+			strconv.Itoa(len(matches)) + " matches. Narrow the term to see more.\n"
+	}
+	return out
+}
+
 // Render is the gnoweb front page. Paths:
 //
 //	""                leaderboard + latest receipts + how it works
 //	"receipt/{id}"    one receipt in full
 //	"worker/{addr}"   one worker's record and receipts
+//	"badge/{addr}"    exportable copy-paste proof badge for a worker
+//	"client/{addr}"   one client's counter-signatures and disputes
+//	"kind/{kind}"     per-kind leaderboard
+//	"stats"           realm-wide aggregates
+//	"search/{term}"   substring search over receipts
 func Render(path string) string {
+	if path == "stats" {
+		return statsPage()
+	}
+	if strings.HasPrefix(path, "badge/") {
+		return badgePage(address(strings.TrimPrefix(path, "badge/")))
+	}
+	if strings.HasPrefix(path, "client/") {
+		return clientPage(address(strings.TrimPrefix(path, "client/")))
+	}
+	if strings.HasPrefix(path, "kind/") {
+		return kindPage(strings.TrimPrefix(path, "kind/"))
+	}
+	if strings.HasPrefix(path, "search/") {
+		return searchPage(strings.TrimPrefix(path, "search/"))
+	}
+	if path == "search" {
+		return searchPage("")
+	}
 	if strings.HasPrefix(path, "receipt/") {
 		id, err := strconv.Atoi(strings.TrimPrefix(path, "receipt/"))
 		if err != nil || id < 0 || id >= len(receipts) {
@@ -574,12 +1067,24 @@ func Render(path string) string {
 			out += "No receipts yet.\n"
 		}
 		for i := len(ids) - 1; i >= 0; i-- {
-			r := receipts[ids[i]]
-			out += "- #" + strconv.Itoa(r.ID) + " [" + r.Status + "] " + r.Title +
-				" (" + r.Kind + ", " + strconv.Itoa(r.RowsChecked) + " rows, " +
-				strconv.Itoa(r.FaultsFound) + " faults)\n"
+			out += receiptLine(receipts[ids[i]])
 		}
+		out += "\nExport this record: see `badge/" + addr.String() +
+			"` for a copy-paste proof badge.\n"
 		return out
+	}
+	if path != "" {
+		// Unknown path: say so and list the real ones. The raw path is
+		// never echoed, so it cannot inject markdown into the page.
+		return "# ProofLedger\n\nUnknown page. Available paths:\n\n" +
+			"- `` — leaderboard and latest receipts\n" +
+			"- `receipt/{id}` — one receipt in full\n" +
+			"- `worker/{addr}` — one worker's record\n" +
+			"- `badge/{addr}` — exportable proof badge\n" +
+			"- `client/{addr}` — one client's counter-signatures and disputes\n" +
+			"- `kind/{kind}` — per-kind leaderboard\n" +
+			"- `stats` — realm-wide aggregates\n" +
+			"- `search/{term}` — search receipts\n"
 	}
 
 	out := "# ProofLedger\n\n"
@@ -636,12 +1141,22 @@ func Render(path string) string {
 		"unique client 15 (cap 150) · average rating x20 · rows checked/1000 " +
 		"(cap 50) · reconciled totals 10 each (cap 50) · open dispute -40. " +
 		"Every number above can be recomputed from the receipts on this realm.\n\n"
+	out += "## Explore\n\n"
+	out += "- `stats` — realm-wide totals, countersignature and dispute rates\n"
+	out += "- `kind/{kind}` — per-kind leaderboard (e.g. `kind/invoice-extraction`)\n"
+	out += "- `worker/{addr}` — a worker's full record · `badge/{addr}` — " +
+		"copy-paste proof badge for GitHub/Contra/Fiverr\n"
+	out += "- `client/{addr}` — a client's counter-signatures, disputes, and silence\n"
+	out += "- `search/{term}` — search titles, kinds, statuses, worker names\n"
+	out += "- `receipt/{id}` — one receipt, with timestamps and dispute deadline\n\n"
+
 	out += "## Use it\n\n"
 	out += "Call `RegisterProfile(name, skills)`, then `CreateReceipt(client, " +
 		"title, kind, fingerprint, summary, rowsChecked, faultsFound, " +
 		"totalsReconciled)`. Your client calls `ApproveReceipt(id, rating)` or " +
 		"`DisputeReceipt(id, reason)`. Kinds: data-cleaning, invoice-extraction, " +
-		"sql-report, dashboard, chatbot, automation, other.\n"
+		"sql-report, dashboard, chatbot, automation, other. " +
+		"Then paste your `badge/{addr}` snippet wherever clients look.\n"
 	return out
 }
 
