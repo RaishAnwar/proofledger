@@ -1,0 +1,4 @@
+# never commit keys or passphrases
+*.key
+*password*
+gnokey-home/
