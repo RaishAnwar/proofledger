@@ -50,7 +50,7 @@ gnokey maketx addpkg \
   -insecure-password-stdin \
   -pkgpath "$PKG" \
   -pkgdir . \
-  -gas-fee 5000ugnot -gas-wanted 50000000 \
+  -gas-fee 100000ugnot -gas-wanted 50000000 \
   -broadcast -chainid onyx-1 \
   -remote "$REMOTE" \
   "$KEY" < "$PW_FILE"

@@ -112,7 +112,8 @@ gno test -v .     # 11 tests: happy paths + every failure path
 ## Deploy to Onyx testnet
 
 Realm path: `gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger`
-Live link (after deploy): https://onyx.testnets.gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger
+Live on Onyx testnet: https://onyx.testnets.gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger
+(deployed at height 1873407, seeded with labelled demo receipts — one client-approved 5/5, one pending)
 
 1. Fund the deployer address from https://faucet.gno.land (Onyx, 100 GNOT
    per claim; hCaptcha — a human step). Deploy + storage deposit needs

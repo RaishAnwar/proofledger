@@ -28,7 +28,7 @@ call() { # key func args...
   gnokey maketx call \
     -home "$HOME_DIR" -insecure-password-stdin \
     -pkgpath "$PKG" -func "$func" "${argflags[@]}" \
-    -gas-fee 5000ugnot -gas-wanted 10000000 \
+    -gas-fee 20000ugnot -gas-wanted 10000000 \
     -broadcast -chainid onyx-1 -remote "$REMOTE" \
     "$key" < "$PW_FILE"
   sleep 2
