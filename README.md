@@ -8,6 +8,72 @@ Built for the **Gnome Tavern Hackathon** (DoraHacks × Gno.land), Onyx testnet (
 > reviews. ProofLedger makes the proof itself on-chain, quantitative, and
 > countersigned by the client who received the work.
 
+## Judges: start here (2 minutes, no wallet)
+
+**[JUDGE.md](JUDGE.md)** is the explicit no-wallet path: open the live
+Onyx realm, click receipt #0 (client-approved 5/5), open the worker
+page, recompute the score of **225** by hand, and see the list of things
+the chain refuses (self-approval, stranger approval, double approval,
+late dispute, early finalize, markdown injection, silence farming) —
+each tied to a named test.
+
+- Live on Onyx testnet:
+  https://onyx.testnets.gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger
+  (height 1873407, deploy tx `PkXg5yLy64ecQGginDBVWeFvjU6f7n1bIg8PQMQ7m5k=`,
+  seeded with labelled demo data: profile + 2 receipts + 1 approval 5/5)
+- Mainnet: pending the organizers' GNOT batch; the judged deployment is
+  this exact code at the same path,
+  `gno.land/r/g1dn4v7wmpf7duwyr3tz99jxe9ahccfej7nrek4h/proofledger`,
+  before the 18 Dec 01:00 UTC deadline. Gno paths are immutable, so the
+  Onyx realm runs the version deployed at that height; the badge/stats/
+  kind/client/search views and dispute evidence in this repo ship in the
+  mainnet version (same core state machine and score; see JUDGE.md).
+- Demo video (≤60s): [proofledger-demo.mp4](proofledger-demo.mp4)
+- Threat model, invariants, anti-farming caps: [SECURITY.md](SECURITY.md)
+- Tests: `gno test -v .` — **20 tests**, happy paths + every failure path.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    W[Worker] -->|CreateReceipt<br/>fingerprint + rows/faults/reconciled| R[(ProofLedger realm<br/>one-way state machine)]
+    C[Named client] -->|ApproveReceipt rating 1-5<br/>or DisputeReceipt within 14d| R
+    W -->|FinalizeReceipt<br/>after 14d silence, lower score| R
+    W -.->|RespondToDispute +<br/>evidence fingerprint| R
+    C -.->|ResolveDispute /<br/>evidence fingerprint| R
+    R --> S[ScoreOf<br/>fixed formula, capped components]
+    R --> V[Render views, computed not cached<br/>leaderboard · receipt · worker · badge<br/>client · kind · stats · search]
+    V --> B[Copy-paste badge on<br/>GitHub / Contra / Fiverr]
+    B -->|link back to on-chain record| R
+```
+
+One realm, zero external dependencies, no coins held or moved. All
+views are read-only `Render` paths computed from the receipts at render
+time, so they can never drift from the record — and cannot move the
+score.
+
+## Judging-criteria map
+
+| Criterion | Weight | Evidence in this repo |
+|---|---|---|
+| Technical implementation | 40 | One-way state machine with caller/status/timing guards before any mutation; anti-farming score (unique-client weighting + caps, silence earns no client bonus); injection-safe rendering; deterministic total-order leaderboards; dispute evidence fingerprints (write-once); zero dependencies, single `addpkg`; **20 tests** incl. every failure path — `proofledger.gno`, `proofledger_test.gno`, [SECURITY.md](SECURITY.md) |
+| User appeal / retention | 20 | Solves platform-locked reputation for data freelancers; the Render front page *is* the product (no frontend to host); exportable badge puts proof where clients actually look (GitHub/Contra/Fiverr); two-sided trust via `client/{addr}`; retention roadmap below |
+| Creativity / originality | 20 | Quantitative QA attestations (rows checked, faults found, totals reconciled) bound to a named client's counter-signature; silence-finalize lifecycle that records work without letting silence farm the strongest signal; not an escrow board, game, or generic notary |
+| Documentation & demo | 20 | [JUDGE.md](JUDGE.md) 2-minute no-wallet path with hand-recomputed score; [SECURITY.md](SECURITY.md) threat model + honest limits; this README (design decisions, deploy/seed scripts); ≤60s demo video; live seeded testnet realm with deploy tx hash |
+
+## Retention roadmap (targets, not traction claims)
+
+No users are claimed today — the seeded realm data is labelled demo.
+These are the thresholds the build is aimed at, and what ships to earn
+each one:
+
+| Horizon | Target | What drives it |
+|---|---|---|
+| Launch (mainnet) | First real countersigned receipts beyond demo data | Badge distribution: every worker who pastes `badge/{addr}` on GitHub/Contra/Fiverr links back to the realm; per-kind leaderboards give each niche (invoice extraction, SQL reports…) its own front page |
+| Month 1 | 10 unique workers with ≥1 approved receipt | Seed from the builder's own freelance profiles; `stats` page makes growth publicly checkable (countersignature rate, dispute rate) |
+| Month 3 | **50 unique users, 500 transactions** | Client pages turn every approval into a second retained user (clients vet workers, workers vet clients); search + kind pages make the realm a discovery surface, not just a record; hosted SVG badge image generated from the same on-chain numbers |
+| Month 6 | Repeat-client rate visible in `stats`; first escrow-companion pilot | Optional escrow realm releasing payment on `ApproveReceipt` (separate realm, this one's invariants untouched); endorsements only if farm-proof (approved-receipt clients only, unique-endorser weighted, capped) |
+
 ## The problem
 
 Freelance marketplaces own your reputation. Leave the platform and your
@@ -182,20 +248,18 @@ gnokey maketx addpkg \
    approves one from a second demo key) so the leaderboard is alive for
    judges. Demo data is labelled as demo in the receipt titles.
 
-## Roadmap (retention phase)
+## Roadmap
 
 Shipped in the current code: exportable proof badge (`badge/{addr}`),
 per-kind leaderboards (`kind/{kind}`), client record page (`client/{addr}`),
 realm stats (`stats`), search (`search/{term}`), receipt timestamps +
 dispute-deadline countdown, and dispute evidence fingerprints.
 
-Next:
-
-- Optional escrow companion realm that releases payment on `ApproveReceipt`
-- Endorsements only if they can be made farm-proof (approved-receipt
-  clients only, unique-endorser weighted, capped) — see Design decisions
-- A hosted badge image (SVG) generated from the same on-chain numbers
-- Mainnet deployment once Onyx usage proves the score formula
+Retention targets and what ships next (escrow companion realm, hosted
+SVG badge, farm-proof endorsements only) are in the retention roadmap
+near the top of this README. Mainnet deployment at the same realm path
+is pending the organizers' GNOT batch and lands before the hackathon
+deadline — see JUDGE.md.
 
 ## License
 
